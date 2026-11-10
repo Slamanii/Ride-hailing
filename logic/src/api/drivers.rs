@@ -7,11 +7,11 @@ use crate::db::{ DbPool };
 use diesel::pg::PgConnection;
 use crate::api::errors::{ ApiError, blocking, json_error, message_body };
 use crate::api::orders::{ OrderKey, OrderRow, await_payout, close_trip, load_order, open_trip };
-use crate::api::riders::{ RideType, OrderSource, DRIVER_RESPONSES, delivery_status, db_now_nullable, same_place };
+use crate::api::riders::{ ItemDetails, RideType, OrderSource, DRIVER_RESPONSES, delivery_status, db_now_nullable, quote, same_place, validate_items, validate_points };
 use crate::services::pricing::{ GeoPoint, distance_between, minimum_distance_between_driver_and_pickup };
 use crate::services::auth::{ AuthUser, Caller };
 use crate::services::korapay::{ self, CreditStatus, DriverCredit };
-use crate::services::{ escrow, zazu };
+use crate::services::{ escrow, preflight, zazu };
 use tokio::sync::Mutex as TokioMutex;
 use tokio::time::sleep;
 use std::time::Duration;
@@ -379,35 +379,25 @@ pub async fn preflight_check(
         return json_error(StatusCode::FORBIDDEN, "Preflight is for the Zazu service");
     }
 
-    use crate::schema::back_drivers::dsl::{back_drivers as drivers, *};
-
-    const MIN_DRIVERS_REQUIRED: usize = 3;
     const MAX_RETRIES: usize = 4;
 
-    let pick_up_point = req.pick_up.clone();
-    let drop_off_point = req.drop_off.clone();
+    let req = req.into_inner();
+    if req.items.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "items must list at least one item");
+    }
+    if let Err(msg) = validate_points(&req.pick_up, &req.drop_off).and_then(|_| validate_items(&req.items)) {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
 
-    let distance_km = distance_between(&pick_up_point, &drop_off_point);
-
-    let estimated_time_min =
-        crate::services::pricing::estimated_time_min(distance_km, &req.ride_type);
-
-    let estimated_price = match req.ride_type {
-        RideType::ASAP => crate::services::pricing::calculate_asap(distance_km, estimated_time_min),
-        RideType::ASAPEXPRESS => crate::services::pricing::calculate_express(distance_km, estimated_time_min),
-    };
-
-    let vehicle_filter: Vec<String> = match req.ride_type {
-        RideType::ASAP => vec!["Bike".to_string()],
-        RideType::ASAPEXPRESS => vec!["EV".to_string()],
-    };
+    let trip_km = distance_between(&req.pick_up, &req.drop_off);
+    let dev_mode = env::var("DEV_MODE").map_or(false, |v| v.trim().eq_ignore_ascii_case("true"));
+    let mut pick = pick_ride_type(trip_km, 0, 0, dev_mode);
 
     for _ in 0..MAX_RETRIES {
-        let result = blocking(&pool, {
-            let vehicle_filter = vehicle_filter.clone();
-            move |conn| Ok(drivers
-                .filter(vehicle_type.eq_any(&vehicle_filter))
-                .filter(status.eq("available"))
+        let result = blocking(&pool, |conn| {
+            use crate::schema::back_drivers::dsl as d;
+            Ok(d::back_drivers
+                .filter(d::status.eq("available"))
                 .limit(50)
                 .select(Driver::as_select())
                 .load::<Driver>(conn)?)
@@ -419,29 +409,69 @@ pub async fn preflight_check(
         };
 
         // A driver with no usable location can't count as nearby.
-        let nearby_count = driver_list
-            .iter()
-            .filter_map(Driver::location)
-            .filter(|location| minimum_distance_between_driver_and_pickup(pick_up_point.clone(), location.clone()))
-            .count();
+        let nearby = |ride_type: RideType| {
+            let vehicles = ride_type.vehicle_types();
+            driver_list
+                .iter()
+                .filter(|driver| vehicles.contains(&driver.vehicle_type))
+                .filter_map(Driver::location)
+                .filter(|location| minimum_distance_between_driver_and_pickup(req.pick_up.clone(), location.clone()))
+                .count()
+        };
 
-        if nearby_count >= MIN_DRIVERS_REQUIRED {
-            return HttpResponse::Ok().json(RidePreflightResponse {
-                can_serve: true,
-                estimated_price,
-                distance_km,
-                estimated_time_min,
-            });
+        pick = pick_ride_type(trip_km, nearby(RideType::ASAP), nearby(RideType::ASAPEXPRESS), dev_mode);
+        if pick.1 {
+            break;
         }
         sleep(Duration::from_millis(500)).await;
     }
 
+    let (ride_type, can_serve) = pick;
+    let quoted = quote(&req.pick_up, &req.drop_off, &ride_type, &req.items);
+    // Only an order we can serve gets one, so a refused preflight can't be booked.
+    let preflight_token = if can_serve {
+        match preflight::issue(req.rider_id, &req.pick_up, &req.drop_off, &ride_type, &req.items) {
+            Ok(token) => Some(token),
+            Err(e) => return e.response(),
+        }
+    } else {
+        None
+    };
     HttpResponse::Ok().json(RidePreflightResponse {
-        can_serve: false,
-        estimated_price,
-        distance_km,
-        estimated_time_min,
+        can_serve,
+        preflight_token,
+        ride_type,
+        estimated_price: quoted.estimated_price,
+        insurance: quoted.insurance,
+        distance_km: quoted.distance_km,
+        estimated_time_min: quoted.estimated_time_min,
     })
+}
+
+// Zazu's ride type is our decision, returned by the preflight. Under ASAP_MAX_KM it's ASAP,
+// otherwise ASAP Express, and that type needs MIN_DRIVERS_NEARBY free drivers near the pickup.
+// A short trip without enough ASAP riders goes to Express if Express has enough.
+// With DEV_MODE=true one free driver of either kind is enough, and the type follows the driver
+// if the preferred one has nobody, because the search only looks at that type's vehicles.
+const ASAP_MAX_KM: f64 = 15.0;
+const MIN_DRIVERS_NEARBY: usize = 3;
+
+fn pick_ride_type(trip_km: f64, nearby_asap: usize, nearby_express: usize, dev_mode: bool) -> (RideType, bool) {
+    let (preferred, preferred_nearby, other, other_nearby) = if trip_km < ASAP_MAX_KM {
+        (RideType::ASAP, nearby_asap, RideType::ASAPEXPRESS, nearby_express)
+    } else {
+        (RideType::ASAPEXPRESS, nearby_express, RideType::ASAP, nearby_asap)
+    };
+    if !dev_mode {
+        if preferred_nearby < MIN_DRIVERS_NEARBY && trip_km < ASAP_MAX_KM && other_nearby >= MIN_DRIVERS_NEARBY {
+            return (other, true);
+        }
+        return (preferred, preferred_nearby >= MIN_DRIVERS_NEARBY);
+    }
+    match (preferred_nearby > 0, other_nearby > 0) {
+        (false, true) => (other, true),
+        (has_driver, _) => (preferred, has_driver),
+    }
 }
 
 pub async fn register_zazu_url(
@@ -917,15 +947,20 @@ pub struct RidePreflightRequest {
     pub rider_id: Uuid,
     pub pick_up: GeoPoint,
     pub drop_off: GeoPoint,
-    pub ride_type: RideType,
+    // What's being sent: the price includes its insurance.
+    pub items: Vec<ItemDetails>,
 }
 
 #[derive(Serialize, Clone)]
 pub struct RidePreflightResponse {
     pub can_serve: bool,
+    // Send back on /riders/ride-request; null when can_serve is false.
+    pub preflight_token: Option<String>,
     pub estimated_price: i64,
     pub distance_km: f64,
-    pub estimated_time_min: i32
+    pub estimated_time_min: i32,
+    pub ride_type: RideType,
+    pub insurance: i64,
 }
 
 #[derive(Debug, Queryable, Serialize, Deserialize, Selectable, Clone)]
@@ -1013,4 +1048,38 @@ pub struct RideOffer {
 pub struct NewRideOffer {
     pub order_id: i64,
     pub driver_id: Uuid,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn under_15km_needs_three_asap_riders() {
+        assert_eq!(pick_ride_type(14.9, 3, 0, false), (RideType::ASAP, true));
+        assert_eq!(pick_ride_type(14.9, 2, 2, false), (RideType::ASAP, false));
+    }
+
+    #[test]
+    fn a_short_trip_falls_back_to_express_with_three_riders() {
+        assert_eq!(pick_ride_type(14.9, 2, 3, false), (RideType::ASAPEXPRESS, true));
+        // A long trip doesn't fall back to ASAP.
+        assert_eq!(pick_ride_type(15.0, 9, 2, false), (RideType::ASAPEXPRESS, false));
+    }
+
+    #[test]
+    fn from_15km_it_is_express_with_three_riders() {
+        assert_eq!(pick_ride_type(15.0, 0, 3, false), (RideType::ASAPEXPRESS, true));
+        assert_eq!(pick_ride_type(40.0, 9, 2, false), (RideType::ASAPEXPRESS, false));
+    }
+
+    #[test]
+    fn dev_mode_takes_one_driver_of_either_kind() {
+        assert_eq!(pick_ride_type(5.0, 1, 0, true), (RideType::ASAP, true));
+        assert_eq!(pick_ride_type(20.0, 0, 1, true), (RideType::ASAPEXPRESS, true));
+        // The preferred type has nobody: the type follows the driver who's there.
+        assert_eq!(pick_ride_type(5.0, 0, 1, true), (RideType::ASAPEXPRESS, true));
+        assert_eq!(pick_ride_type(20.0, 1, 0, true), (RideType::ASAP, true));
+        assert_eq!(pick_ride_type(5.0, 0, 0, true), (RideType::ASAP, false));
+    }
 }

@@ -20,7 +20,7 @@ use crate::services::pricing::{ GeoPoint, distance_between };
 use crate::services::pricing;
 use crate::services::phone::normalize_phone;
 use crate::services::korapay::{ self, RefundOutcome };
-use crate::services::zazu;
+use crate::services::{ preflight, zazu };
 use crate::services::areas::require_service_area;
 use crate::services::notifications::calculate_eta;
 use crate::api::drivers::{ Driver, NewRideOffer, AssignOutcome, assign_order, max_active_orders, refresh_driver_status, returning_counts };
@@ -934,6 +934,8 @@ async fn zazu_ride_request(pool: &web::Data<DbPool>, req: CreateRideRequest) -> 
     let order_ref = req.order_ref.ok_or_else(|| ApiError::BadRequest("order_ref is required for Zazu orders".into()))?;
     let rider_id = req.rider_id.ok_or_else(|| ApiError::BadRequest("rider_id is required for Zazu orders".into()))?;
     let customer_phone = req.customer_phone.clone().ok_or_else(|| ApiError::BadRequest("customer_phone is required".into()))?;
+    // Zazu books exactly what the preflight answered for: the same rider, route, ride type and items.
+    preflight::check(req.preflight_token.as_deref(), rider_id, &req.pick_up, &req.drop_off, &req.ride_type, &req.items)?;
 
     let (order_id, price, minutes) = blocking(pool, move |conn| conn.transaction(|conn| {
         validate_rider_account(conn, rider_id)
@@ -1051,6 +1053,9 @@ pub struct CreateRideRequest {
     pub user_phone_number: Option<String>,
     #[serde(default)]
     pub vendor_phone_number: Option<String>,
+    // Required from Zazu: what /drivers/ride-preflight returned. Unused for app orders.
+    #[serde(default)]
+    pub preflight_token: Option<String>,
     // Required: Zazu sends it; app orders fill it from the customer's profile.
     #[serde(default)]
     pub customer_phone: Option<String>,
