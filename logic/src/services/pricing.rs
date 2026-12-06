@@ -18,7 +18,8 @@ pub fn estimated_time_min(distance_km: f64, ride_type: &RideType) -> i32 {
         RideType::ASAPEXPRESS => 40.0,   
     };
 
-    let time_hours = distance_km / (avg_speed * traffic_factor); 
+    // Traffic slows the trip down: it lengthens the time, it doesn't raise the speed.
+    let time_hours = distance_km * traffic_factor / avg_speed;
     (time_hours * 60.0).round() as i32
 }
 

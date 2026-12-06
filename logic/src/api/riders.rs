@@ -20,7 +20,7 @@ use crate::services::pricing::{ GeoPoint, distance_between };
 use crate::services::pricing;
 use crate::services::phone::normalize_phone;
 use crate::services::korapay::{ self, RefundOutcome };
-use crate::services::{ preflight, zazu };
+use crate::services::{ preflight, routes, zazu };
 use crate::services::areas::require_service_area;
 use crate::services::notifications::calculate_eta;
 use crate::api::drivers::{ Driver, NewRideOffer, AssignOutcome, assign_order, max_active_orders, refresh_driver_status, returning_counts };
@@ -377,15 +377,18 @@ fn order_still_searching(connection: &mut PgConnection, order_id: i64) -> Result
     .map_err(|e| e.to_string())
 }
 
-// The closest drivers who can take the order, nearest first, capped at DRIVERS_PER_ROUND.
+// Drivers who could take the order, with their positions, nearest first in a straight line,
+// capped at CANDIDATES_TO_MEASURE; closest_by_road then keeps those in range by road.
 // Eligible means online with a free slot by their live order count (busy is included because
-// the stored status can lag a delivery finishing in the app), in range of the pickup, not
-// passed over for this order in the last RETRY_DRIVER_AFTER_MINS, and not holding a live offer
-// for another order.
+// the stored status can lag a delivery finishing in the app), within the radius in a straight
+// line (which the road can only lengthen), not passed over for this order in the last
+// RETRY_DRIVER_AFTER_MINS, and not holding a live offer for another order.
 // Drivers whose last position is older than this are left out of the search.
 const LOCATION_STALE_MINS: u32 = 10;
+// How many of the straight-line nearest are measured by road each round.
+const CANDIDATES_TO_MEASURE: usize = 25;
 
-fn load_candidates(connection: &mut PgConnection, order_id: i64, input: &SearchInput, radius_km: f64) -> Result<Vec<Driver>, String> {
+fn load_candidates(connection: &mut PgConnection, order_id: i64, input: &SearchInput, radius_km: f64) -> Result<Vec<(GeoPoint, Driver)>, String> {
     use crate::schema::back_drivers::dsl as d;
     use crate::schema::app_ride_offers::dsl as ro;
     use crate::schema::app_delivery_orders::dsl as o;
@@ -405,7 +408,7 @@ fn load_candidates(connection: &mut PgConnection, order_id: i64, input: &SearchI
         .into_iter()
         .collect();
 
-    let mut nearby: Vec<(f64, Driver)> = d::back_drivers
+    let mut nearby: Vec<(f64, GeoPoint, Driver)> = d::back_drivers
         .filter(d::vehicle_type.eq_any(&input.vehicle_types))
         .filter(d::status.eq_any(vec!["available", "busy"]))
         // A driver whose app stopped reporting may be far from where the row says.
@@ -420,7 +423,7 @@ fn load_candidates(connection: &mut PgConnection, order_id: i64, input: &SearchI
         .filter_map(|driver| {
             let location: GeoPoint = serde_json::from_value(driver.driver_location.clone()).ok()?;
             let distance = distance_between(&location, &input.pick_up);
-            (distance <= radius_km).then_some((distance, driver))
+            (distance <= radius_km).then_some((distance, location, driver))
         })
         .collect();
 
@@ -428,7 +431,7 @@ fn load_candidates(connection: &mut PgConnection, order_id: i64, input: &SearchI
         return Ok(Vec::new());
     }
 
-    let ids: Vec<Uuid> = nearby.iter().map(|(_, driver)| driver.driver_id).collect();
+    let ids: Vec<Uuid> = nearby.iter().map(|(_, _, driver)| driver.driver_id).collect();
     let mut loads: HashMap<Uuid, i64> = o::app_delivery_orders
         .filter(o::driver_id.eq_any(ids.clone()))
         .filter(o::status.eq(delivery_status("arriving_pickup")).or(o::status.eq(delivery_status("in_transit"))))
@@ -444,11 +447,29 @@ fn load_candidates(connection: &mut PgConnection, order_id: i64, input: &SearchI
         *loads.entry(id).or_insert(0) += count;
     }
 
-    nearby.retain(|(_, driver)| {
+    nearby.retain(|(_, _, driver)| {
         loads.get(&driver.driver_id).copied().unwrap_or(0) < max_active_orders(&driver.vehicle_type)
     });
     nearby.sort_by(|a, b| a.0.total_cmp(&b.0));
-    Ok(nearby.into_iter().take(DRIVERS_PER_ROUND).map(|(_, driver)| driver).collect())
+    Ok(nearby.into_iter().take(CANDIDATES_TO_MEASURE).map(|(_, at, driver)| (at, driver)).collect())
+}
+
+// The candidates within `radius_km` of the pickup by road, nearest by road first, capped at
+// DRIVERS_PER_ROUND. One Google request a round (routes::road_km_from).
+async fn closest_by_road(candidates: Vec<(GeoPoint, Driver)>, pick_up: &GeoPoint, radius_km: f64) -> Vec<Driver> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let positions: Vec<GeoPoint> = candidates.iter().map(|(at, _)| at.clone()).collect();
+    let road_km = routes::road_km_from(&positions, pick_up).await;
+    let mut in_range: Vec<(f64, Driver)> = candidates
+        .into_iter()
+        .zip(road_km)
+        .filter(|(_, km)| *km <= radius_km)
+        .map(|((_, driver), km)| (km, driver))
+        .collect();
+    in_range.sort_by(|a, b| a.0.total_cmp(&b.0));
+    in_range.into_iter().take(DRIVERS_PER_ROUND).map(|(_, driver)| driver).collect()
 }
 
 // Offer mode: offers the order to one driver and waits for accept or decline. Inserting the
@@ -660,6 +681,7 @@ pub async fn run_assign_driver(pool: web::Data<DbPool>, order_id: i64, resume: O
                 }
             }
         };
+        let candidates = closest_by_road(candidates, &input.pick_up, radius_km).await;
 
         for driver in candidates {
             if deadline.saturating_duration_since(Instant::now()) < window {
@@ -740,9 +762,10 @@ pub fn validate_rider_account(
 
 // Price and time for one ride type. Quoted before payment; the checkout charges this price.
 // The price for a route, ride type and package. Every place that prices a trip (quote screen,
-// checkout, ride request, the stored request) calls this with the same items, so they agree.
-pub fn quote(pick_up: &GeoPoint, drop_off: &GeoPoint, ride_type: &RideType, items: &[ItemDetails]) -> RideQuote {
-    let distance_km = distance_between(pick_up, drop_off);
+// checkout, ride request, the stored request) calls this with the same items and the road
+// distance routes::route_km gives for the same two points, so they agree.
+pub fn quote(route_km: f64, ride_type: &RideType, items: &[ItemDetails]) -> RideQuote {
+    let distance_km = route_km;
     let estimated_time_min = pricing::estimated_time_min(distance_km, ride_type);
     let base = match ride_type {
         RideType::ASAP => pricing::calculate_asap(distance_km, estimated_time_min),
@@ -773,21 +796,23 @@ pub async fn ride_quote(
     if let Err(e) = blocking(&pool, move |conn| require_service_area(conn, &pick, &drop)).await {
         return e.response();
     }
+    let km = routes::route_km(&pool, &pick_up, &drop_off).await;
     let quotes: Vec<RideQuote> = [RideType::ASAP, RideType::ASAPEXPRESS]
         .iter()
-        .map(|ride_type| quote(&pick_up, &drop_off, ride_type, &items))
+        .map(|ride_type| quote(km, ride_type, &items))
         .collect();
     HttpResponse::Ok().json(quotes)
 }
 
 // Stores the request for this order unless one is already on file, and returns its quote.
-fn ensure_ride_request(conn: &mut PgConnection, req: &CreateRideRequest, rider_id: Uuid, order_ref: Uuid) -> Result<(i64, i32), ApiError> {
+// `route_km`: routes::route_km for the request's points, looked up before the transaction.
+fn ensure_ride_request(conn: &mut PgConnection, req: &CreateRideRequest, rider_id: Uuid, order_ref: Uuid, route_km: f64) -> Result<(i64, i32), ApiError> {
     use crate::schema::back_ride_request::dsl::back_ride_request as ride_request;
 
     if let Some(existing) = find_ride_request(conn, order_ref)? {
         return Ok((existing.estimated_price, existing.estimated_time_min));
     }
-    let new_request = NewRideRequest::new(req, rider_id, order_ref).map_err(ApiError::Internal)?;
+    let new_request = NewRideRequest::new(req, rider_id, order_ref, route_km).map_err(ApiError::Internal)?;
     diesel::insert_into(ride_request)
         .values(&new_request)
         .execute(conn)?;
@@ -906,8 +931,10 @@ async fn app_ride_request(pool: &web::Data<DbPool>, user_id: Uuid, req: CreateRi
         return Err(ApiError::Conflict("pick_up or drop_off differs from the paid order".into()));
     }
 
-    // The money must have arrived and cover this request's price (ride type and distance).
-    let price = quote(&req.pick_up, &req.drop_off, &req.ride_type, &req.items).estimated_price;
+    // The money must have arrived and cover this request's price (ride type and distance). The
+    // route was cached when it was quoted, so this is the distance the checkout charged for.
+    let km = routes::route_km(pool, &req.pick_up, &req.drop_off).await;
+    let price = quote(km, &req.ride_type, &req.items).estimated_price;
     paid_app_order(&order, price).await?;
 
     let order_id = order.id;
@@ -923,7 +950,7 @@ async fn app_ride_request(pool: &web::Data<DbPool>, user_id: Uuid, req: CreateRi
             _ => return Err(ApiError::Conflict("Order already has a driver or is finished".into())),
         }
         let order_ref = order.order_ref.ok_or_else(|| ApiError::Internal("order has no order_ref".into()))?;
-        ensure_ride_request(conn, &req, user_id, order_ref)
+        ensure_ride_request(conn, &req, user_id, order_ref, km)
     })).await?;
 
     start_search(pool.clone(), order_id);
@@ -936,6 +963,8 @@ async fn zazu_ride_request(pool: &web::Data<DbPool>, req: CreateRideRequest) -> 
     let customer_phone = req.customer_phone.clone().ok_or_else(|| ApiError::BadRequest("customer_phone is required".into()))?;
     // Zazu books exactly what the preflight answered for: the same rider, route, ride type and items.
     preflight::check(req.preflight_token.as_deref(), rider_id, &req.pick_up, &req.drop_off, &req.ride_type, &req.items)?;
+    // Cached by the preflight, so the price matches what it quoted.
+    let km = routes::route_km(pool, &req.pick_up, &req.drop_off).await;
 
     let (order_id, price, minutes) = blocking(pool, move |conn| conn.transaction(|conn| {
         validate_rider_account(conn, rider_id)
@@ -958,7 +987,7 @@ async fn zazu_ride_request(pool: &web::Data<DbPool>, req: CreateRideRequest) -> 
             })?,
         };
 
-        let (price, minutes) = ensure_ride_request(conn, &req, rider_id, order_ref)?;
+        let (price, minutes) = ensure_ride_request(conn, &req, rider_id, order_ref, km)?;
         Ok((order_id, price, minutes))
     })).await?;
 
@@ -1177,8 +1206,8 @@ pub struct NewRideRequest {
 
 
 impl NewRideRequest {
-    pub fn new(req: &CreateRideRequest, rider_id: Uuid, order_ref: Uuid) -> Result<Self, String> {
-        let quote = quote(&req.pick_up, &req.drop_off, &req.ride_type, &req.items);
+    pub fn new(req: &CreateRideRequest, rider_id: Uuid, order_ref: Uuid, route_km: f64) -> Result<Self, String> {
+        let quote = quote(route_km, &req.ride_type, &req.items);
         let json = |value: Result<serde_json::Value, serde_json::Error>, field: &str| {
             value.map_err(|e| format!("could not store {}: {}", field, e))
         };

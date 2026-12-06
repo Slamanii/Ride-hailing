@@ -8,10 +8,10 @@ use diesel::pg::PgConnection;
 use crate::api::errors::{ ApiError, blocking, json_error, message_body };
 use crate::api::orders::{ OrderKey, OrderRow, await_payout, close_trip, load_order, open_trip };
 use crate::api::riders::{ ItemDetails, RideType, OrderSource, DRIVER_RESPONSES, delivery_status, db_now_nullable, quote, same_place, validate_items, validate_points };
-use crate::services::pricing::{ GeoPoint, distance_between, minimum_distance_between_driver_and_pickup };
+use crate::services::pricing::{ GeoPoint, distance_between };
 use crate::services::auth::{ AuthUser, Caller };
 use crate::services::korapay::{ self, CreditStatus, DriverCredit };
-use crate::services::{ escrow, preflight, zazu };
+use crate::services::{ escrow, preflight, routes, zazu };
 use tokio::sync::Mutex as TokioMutex;
 use tokio::time::sleep;
 use std::time::Duration;
@@ -389,7 +389,8 @@ pub async fn preflight_check(
         return json_error(StatusCode::BAD_REQUEST, msg);
     }
 
-    let trip_km = distance_between(&req.pick_up, &req.drop_off);
+    // Road distance (and the route cached for the ride request's price).
+    let trip_km = routes::route_km(&pool, &req.pick_up, &req.drop_off).await;
     let dev_mode = env::var("DEV_MODE").map_or(false, |v| v.trim().eq_ignore_ascii_case("true"));
     let mut pick = pick_ride_type(trip_km, 0, 0, dev_mode);
 
@@ -408,14 +409,22 @@ pub async fn preflight_check(
             Err(e) => return e.response(),
         };
 
-        // A driver with no usable location can't count as nearby.
+        // Nearby is by road. The straight line is never longer than the road, so it rules out
+        // the rest for free and only those left are measured by Google, in one request. A driver
+        // with no usable location can't count.
+        let maybe_near: Vec<(String, GeoPoint)> = driver_list
+            .iter()
+            .filter_map(|driver| driver.location().map(|at| (driver.vehicle_type.clone(), at)))
+            .filter(|(_, at)| distance_between(at, &req.pick_up) <= NEARBY_KM)
+            .collect();
+        let positions: Vec<GeoPoint> = maybe_near.iter().map(|(_, at)| at.clone()).collect();
+        let road_km = if positions.is_empty() { Vec::new() } else { routes::road_km_from(&positions, &req.pick_up).await };
         let nearby = |ride_type: RideType| {
             let vehicles = ride_type.vehicle_types();
-            driver_list
+            maybe_near
                 .iter()
-                .filter(|driver| vehicles.contains(&driver.vehicle_type))
-                .filter_map(Driver::location)
-                .filter(|location| minimum_distance_between_driver_and_pickup(req.pick_up.clone(), location.clone()))
+                .zip(&road_km)
+                .filter(|((vehicle, _), km)| vehicles.contains(vehicle) && **km <= NEARBY_KM)
                 .count()
         };
 
@@ -427,7 +436,7 @@ pub async fn preflight_check(
     }
 
     let (ride_type, can_serve) = pick;
-    let quoted = quote(&req.pick_up, &req.drop_off, &ride_type, &req.items);
+    let quoted = quote(trip_km, &ride_type, &req.items);
     // Only an order we can serve gets one, so a refused preflight can't be booked.
     let preflight_token = if can_serve {
         match preflight::issue(req.rider_id, &req.pick_up, &req.drop_off, &ride_type, &req.items) {
@@ -455,6 +464,8 @@ pub async fn preflight_check(
 // if the preferred one has nobody, because the search only looks at that type's vehicles.
 const ASAP_MAX_KM: f64 = 15.0;
 const MIN_DRIVERS_NEARBY: usize = 3;
+// "Nearby": this far from the pickup by road.
+const NEARBY_KM: f64 = 5.0;
 
 fn pick_ride_type(trip_km: f64, nearby_asap: usize, nearby_express: usize, dev_mode: bool) -> (RideType, bool) {
     let (preferred, preferred_nearby, other, other_nearby) = if trip_km < ASAP_MAX_KM {

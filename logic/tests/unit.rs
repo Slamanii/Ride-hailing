@@ -85,14 +85,14 @@ fn calculate_express_matches_asap_at_same_inputs() {
 
 #[test]
 fn estimated_time_asap_30km() {
-    // 30 / (30 * 1.3) = 0.7692 hrs = 46.15 min → 46
-    assert_eq!(estimated_time_min(30.0, &RideType::ASAP), 46);
+    // Traffic lengthens the trip: 30 * 1.3 / 30 = 1.3 hrs = 78 min
+    assert_eq!(estimated_time_min(30.0, &RideType::ASAP), 78);
 }
 
 #[test]
 fn estimated_time_express_30km() {
-    // 30 / (40 * 1.3) = 0.5769 hrs = 34.6 min → 35
-    assert_eq!(estimated_time_min(30.0, &RideType::ASAPEXPRESS), 35);
+    // 30 * 1.3 / 40 = 0.975 hrs = 58.5 min → 59
+    assert_eq!(estimated_time_min(30.0, &RideType::ASAPEXPRESS), 59);
 }
 
 #[test]

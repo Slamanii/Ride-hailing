@@ -14,6 +14,7 @@ pub mod areas;
 pub mod invest;
 pub mod sessions;
 pub mod preflight;
+pub mod routes;
 
 pub fn init(cfg: &mut ServiceConfig) {
     cfg.service(matching::routes())

@@ -201,7 +201,9 @@ pub async fn initialize(
     if let Err(msg) = validate_items(&req.items) {
         return json_error(StatusCode::BAD_REQUEST, msg);
     }
-    let quoted = quote(&req.pick_up, &req.drop_off, &req.ride_type, &req.items);
+    // Road distance, cached when the route was quoted, so the same points price the same.
+    let km = crate::services::routes::route_km(&pool, &req.pick_up, &req.drop_off).await;
+    let quoted = quote(km, &req.ride_type, &req.items);
     let (price, insurance) = (quoted.estimated_price, quoted.insurance);
     if price != req.price {
         return json_error(StatusCode::CONFLICT, format!("Price has changed: this trip now costs {}; quote again", price));
